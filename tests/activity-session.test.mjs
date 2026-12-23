@@ -29,6 +29,9 @@ function makeStorage() {
   };
 }
 
+// Not the current time: near midnight a session is split in two and the counts change.
+const TODAY_10AM = new Date().setHours(10, 0, 0, 0);
+
 function makeClock(start) {
   let t = start;
   return { now: () => t, advance: (ms) => { t += ms; return t; }, get: () => t };
@@ -43,7 +46,7 @@ function withTracker(fn) {
 const IDLE_MS = 5 * 60 * 1000;
 
 test('idle boundary ends the session and caps activeSeconds at the idle limit', () => withTracker(() => {
-  const clock = makeClock(Date.now());
+  const clock = makeClock(TODAY_10AM);
   let visible = true;
   const records = [];
   const tracker = createSessionTracker({
@@ -65,7 +68,7 @@ test('idle boundary ends the session and caps activeSeconds at the idle limit', 
 }));
 
 test('signal() after idle timeout starts a second session with a new ID', () => withTracker(() => {
-  const clock = makeClock(Date.now());
+  const clock = makeClock(TODAY_10AM);
   const records = [];
   const tracker = createSessionTracker({
     kind: 'usage-session', itemType: 'document', storageKey: 'test.resume',
@@ -85,7 +88,7 @@ test('signal() after idle timeout starts a second session with a new ID', () => 
 }));
 
 test('background then resume produces two sessions, not one merged range', () => withTracker(() => {
-  const clock = makeClock(Date.now());
+  const clock = makeClock(TODAY_10AM);
   let visible = true;
   const records = [];
   const tracker = createSessionTracker({
@@ -109,7 +112,7 @@ test('background then resume produces two sessions, not one merged range', () =>
 }));
 
 test('switching items ends the previous session', () => withTracker(() => {
-  const clock = makeClock(Date.now());
+  const clock = makeClock(TODAY_10AM);
   const records = [];
   const tracker = createSessionTracker({
     kind: 'usage-session', itemType: 'document', storageKey: 'test.switch',
@@ -126,7 +129,7 @@ test('switching items ends the previous session', () => withTracker(() => {
 }));
 
 test('a session with zero activeSeconds is never recorded', () => withTracker(() => {
-  const clock = makeClock(Date.now());
+  const clock = makeClock(TODAY_10AM);
   const records = [];
   const tracker = createSessionTracker({
     kind: 'usage-session', itemType: 'document', storageKey: 'test.zero',
@@ -139,7 +142,7 @@ test('a session with zero activeSeconds is never recorded', () => withTracker(()
 }));
 
 test('clearItem() prevents signal() from resuming after idle, stop() alone does not', () => withTracker(() => {
-  const clock = makeClock(Date.now());
+  const clock = makeClock(TODAY_10AM);
   const records = [];
   const tracker = createSessionTracker({
     kind: 'usage-session', itemType: 'document', storageKey: 'test.clear',
