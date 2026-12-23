@@ -54,6 +54,7 @@ import {
 import {
   createBoard, loadBoard, saveBoard, renameBoard, listBoards, deleteBoard,
   purgeBoard, formatBytes, formatDate, DEFAULT_APP_STATE, readPreviousContent,
+  getBoard, onlyRenamed,
 } from "./boards.js";
 import { readSetting, writeSetting, storageEstimate } from "./store.js";
 import {
@@ -94,6 +95,9 @@ class SlateApp {
     this.savePromise = null;
     this.saveGeneration = 0;
     this.saveState = "saved";
+    // What is on disk, as far as this window knows (see contentMark).
+    this.savedMark = null;
+    this.savedView = null;
     this.journalContentFingerprint = null;
     this.frame = null;
     this.usageSessions = createSessionTracker({
@@ -158,7 +162,10 @@ class SlateApp {
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") { this.usageSessions.stop(); this.saveNow({ blocking: true }); }
       else if (this.board) this.usageSessions.start({ id: this.board.id, title: this.board.title || "Untitled", itemType: "drawing-board" });
+      if (document.visibilityState === "visible") void this.refreshIfStale();
     });
+    window.addEventListener("focus", () => { void this.refreshIfStale(); });
+    window.addEventListener("pageshow", (event) => { if (event.persisted) void this.refreshIfStale(); });
 
     this.fitCanvas();
     this.selectTool("selection");
@@ -234,6 +241,8 @@ class SlateApp {
     this.snapToObjects = loaded.appState.objectsSnapModeEnabled !== false;
     this.search = null;
     this.selection = new Set();
+    this.savedMark = this.contentMark();
+    this.savedView = JSON.stringify(this.boardContent().appState);
     await writeSetting(LAST_BOARD_KEY, id).catch(() => {});
     this.applyBackground();
     this.markStatic();
@@ -731,6 +740,25 @@ class SlateApp {
     return width;
   };
 
+  /** The box a free-standing text needs (labels are laid out by their host). */
+  textSize(element) {
+    const lines = String(element.text ?? "").split("\n");
+    const width = Math.max(...lines.map((line) => this.measureLine(line || " ", element)));
+    const height = lines.length * (element.fontSize || 20) * (element.lineHeight || 1.25);
+    return { width: Math.ceil(width), height: Math.ceil(height) };
+  }
+
+  /**
+   * A style change for each element. Text gets its new box along with a new
+   * font, or its frame, hit area and exports keep the old size.
+   */
+  styleChanges(elements, changes) {
+    if (!["fontSize", "fontFamily", "lineHeight"].some((key) => key in changes)) return changes;
+    return elements.map((element) => (element.type === "text" && !element.containerId
+      ? { ...changes, ...this.textSize({ ...element, ...changes }) }
+      : changes));
+  }
+
   /** Elements that follow `ids` around: bound arrows and bound labels. */
   bindingCompanions(ids) {
     const moving = new Set(ids);
@@ -1050,12 +1078,13 @@ class SlateApp {
 
   pasteSelectionStyles() {
     const style = pasteStyles();
-    const ids = this.selectedElements().map((element) => element.id);
+    const selected = this.selectedElements();
+    const ids = selected.map((element) => element.id);
     if (!style || !ids.length) {
       toast("Copy a style first.", { tone: "warn" });
       return;
     }
-    this.history.run(Actions.update(ids, style));
+    this.history.run(Actions.update(ids, this.styleChanges(selected, style)));
     this.syncBindings(ids, { layout: true, merge: true });
     this.markStatic();
     this.requestRender();
@@ -1273,21 +1302,12 @@ class SlateApp {
       // unselectable text element is a trap on the canvas.
       if (!isNew) this.history.run(Actions.delete([element.id]));
     } else {
-      const ctx = this.renderer.layers.static.ctx;
-      ctx.save();
-      ctx.font = `${element.fontSize}px ${fontStackFor(element.fontFamily)}`;
-      const lines = text.split("\n");
-      let width = 0;
-      for (const line of lines) width = Math.max(width, ctx.measureText(line || " ").width);
-      ctx.restore();
-      const height = lines.length * element.fontSize * (element.lineHeight || 1.25);
       const changes = {
         text,
         // originalText must move with text or excalidraw.com shows the old
         // string when the file is reopened there (Build_Plan 5-1).
         originalText: text,
-        width: Math.ceil(width),
-        height: Math.ceil(height),
+        ...this.textSize({ ...element, text }),
       };
       if (isNew) {
         this.history.run(Actions.add([{ ...element, ...changes }]));
@@ -1394,6 +1414,58 @@ class SlateApp {
     return `${text.length}:${hash.toString(16)}`;
   }
 
+  /**
+   * Changes whenever the drawing changes. Every edit restamps the element it
+   * touches (Scene.patch), so this needs no copy of the board. Scrolling and
+   * zooming are not part of it.
+   */
+  contentMark() {
+    const stamps = this.scene.all().map((element) => `${element.id}:${element.version}:${element.versionNonce}`);
+    return `${this.background}|${stamps.join(",")}`;
+  }
+
+  /**
+   * Write the board, or keep this window's version as a separate board when
+   * another window has changed the same one in the meantime. Overwriting it
+   * would silently delete what was drawn there.
+   */
+  async writeBoard(payload, contentChanged) {
+    try {
+      return await saveBoard(this.board, payload, { contentChanged });
+    } catch (error) {
+      if (error?.code !== "BOARD_CHANGED") throw error;
+      const copy = await saveBoard(await createBoard(`${this.board.title || "Untitled"} (copy)`), payload);
+      await writeSetting(LAST_BOARD_KEY, copy.id).catch(() => {});
+      this.usageSessions.start({ id: copy.id, title: copy.title, itemType: "drawing-board" });
+      toast(`This board was also changed in another window. Your version is kept as "${copy.title}".`, { tone: "warn", timeout: 10000 });
+      return copy;
+    }
+  }
+
+  /** Coming back to a window that has nothing unsaved: show the newer version. */
+  async refreshIfStale() {
+    const busy = () => !this.board || this.editing || this.savePromise || this.gestureInFlight()
+      || this.contentMark() !== this.savedMark;
+    if (busy()) return;
+    const { id } = this.board;
+    const epoch = this.boardEpoch;
+    const stored = await getBoard(id).catch(() => null);
+    if (!stored || stored.deletedAt || epoch !== this.boardEpoch || busy() || this.board.id !== id) return;
+    if (stored.updatedAt === this.board.updatedAt) return;
+    if (onlyRenamed(stored, this.board)) {
+      this.board = stored;
+      this.updateChrome();
+      return;
+    }
+    const viewport = { ...this.viewport };
+    await this.openBoard(id, { flush: false });
+    this.viewport = viewport;
+    this.markStatic();
+    this.requestRender();
+    this.refreshProps();
+    toast("Updated with the changes from another window.");
+  }
+
   boardContent() {
     return {
       elements: this.scene.toJSON(),
@@ -1423,13 +1495,21 @@ class SlateApp {
           // Tombstoned image elements still count as users, so Undo keeps working.
           this.pruneFiles();
           const payload = this.boardContent();
+          const mark = this.contentMark();
+          const view = JSON.stringify(payload.appState);
+          const drawingChanged = mark !== this.savedMark;
+          // Nothing new: writing anyway would push this window's older copy
+          // over whatever another window has saved.
+          if (!drawingChanged && view === this.savedView) continue;
           const nextFingerprint = this.contentFingerprint({
             elements: payload.elements,
             background: payload.appState.viewBackgroundColor,
             files: payload.files,
           });
           const contentChanged = this.journalContentFingerprint !== null && nextFingerprint !== this.journalContentFingerprint;
-          this.board = await saveBoard(this.board, payload);
+          this.board = await this.writeBoard(payload, drawingChanged);
+          this.savedMark = mark;
+          this.savedView = view;
           this.journalContentFingerprint = nextFingerprint;
           if (contentChanged) journal.recordActivity(this.board, "edited", { at: this.board.updatedAt }).catch(() => {});
           // A second edit during the write needs its own snapshot. All callers
@@ -1442,10 +1522,11 @@ class SlateApp {
         toast("Could not save. Keep this board open and use Menu → Backup all boards.", { tone: "error", timeout: 10000 });
         console.warn("[slate] save failed:", error?.message || error);
         return false;
-      } finally {
-        this.savePromise = null;
       }
-    })();
+      // Not a finally block inside: with nothing to write the function ends
+      // before the assignment above, which would then leave a finished promise
+      // here and block every later save.
+    })().finally(() => { this.savePromise = null; });
     return this.savePromise;
   }
 
@@ -1633,7 +1714,7 @@ class SlateApp {
 
   async exportLibrary(items) {
     const blob = new Blob([JSON.stringify(libraryFile(items))], { type: "application/json" });
-    await shareOrDownload(blob, safeFilename("library", "excalidrawlib"));
+    if (await shareOrDownload(blob, safeFilename("library", "excalidrawlib")) === "cancelled") return;
     toast("Library exported.");
   }
 
@@ -1805,48 +1886,53 @@ class SlateApp {
   onKeyDown(event, typing) {
     if (typing || anyDialogOpen() || contextMenuOpen()) return;
     const meta = event.metaKey || event.ctrlKey;
+    // With a Korean (or Russian, Greek…) keyboard `key` is that letter; `code`
+    // still names the key, so the shortcuts keep working without switching.
+    const letter = !/^[a-z]$/i.test(event.key) && /^Key[A-Z]$/.test(event.code || "")
+      ? event.code.slice(3).toLowerCase()
+      : event.key.toLowerCase();
 
-    if (meta && event.key.toLowerCase() === "z") {
+    if (meta && letter === "z") {
       event.preventDefault();
       if (event.shiftKey) this.redo(); else this.undo();
       return;
     }
-    if (meta && event.key.toLowerCase() === "y") {
+    if (meta && letter === "y") {
       event.preventDefault();
       this.redo();
       return;
     }
-    if (meta && event.key.toLowerCase() === "a") {
+    if (meta && letter === "a") {
       event.preventDefault();
       this.selectAll();
       return;
     }
-    if (meta && event.key.toLowerCase() === "d") {
+    if (meta && letter === "d") {
       event.preventDefault();
       this.duplicateSelection();
       return;
     }
-    if (meta && event.key.toLowerCase() === "g") {
+    if (meta && letter === "g") {
       event.preventDefault();
       if (event.shiftKey) this.ungroupSelection(); else this.groupSelection();
       return;
     }
-    if (meta && event.key.toLowerCase() === "c") {
+    if (meta && letter === "c") {
       event.preventDefault();
       this.copySelection();
       return;
     }
-    if (meta && event.key.toLowerCase() === "x") {
+    if (meta && letter === "x") {
       event.preventDefault();
       this.copySelection({ cut: true });
       return;
     }
-    if (meta && event.key.toLowerCase() === "v") {
+    if (meta && letter === "v") {
       event.preventDefault();
       this.paste();
       return;
     }
-    if (meta && event.key.toLowerCase() === "f") {
+    if (meta && letter === "f") {
       event.preventDefault();
       this.openSearch();
       return;
@@ -1899,9 +1985,9 @@ class SlateApp {
       this.zoomToSelection();
       return;
     }
-    if (event.shiftKey && ["H", "V"].includes(event.key.toUpperCase()) && this.selection.size) {
+    if (event.shiftKey && ["h", "v"].includes(letter) && this.selection.size) {
       event.preventDefault();
-      this.flip(event.key.toUpperCase() === "H" ? "x" : "y");
+      this.flip(letter === "h" ? "x" : "y");
       return;
     }
     if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key) && this.selection.size) {
@@ -1914,8 +2000,7 @@ class SlateApp {
       return;
     }
 
-    const key = event.key.toLowerCase();
-    const byLetter = TOOLS.find((tool) => tool.shortcut === key);
+    const byLetter = TOOLS.find((tool) => tool.shortcut === letter);
     if (byLetter) {
       event.preventDefault();
       this.selectTool(byLetter.id);
@@ -2082,8 +2167,13 @@ class SlateApp {
   async renameCurrentBoard() {
     if (!this.board) return;
     const title = await promptDialog({ title: "Rename board", label: "Board name", value: this.board.title });
-    if (!title) return;
-    this.board = await renameBoard(this.board.id, title);
+    if (!title || !await this.saveNow()) return;
+    const stored = await getBoard(this.board.id);
+    const renamed = await renameBoard(this.board.id, title);
+    if (!renamed) return;
+    // Taking over the new stamp of a board that another window changed would
+    // hide that change from the next save.
+    this.board = stored.updatedAt === this.board.updatedAt ? renamed : { ...this.board, title };
     this.updateChrome();
     journal.recordActivity(this.board, "edited", { at: this.board.updatedAt }).catch(() => {});
   }
@@ -2312,7 +2402,7 @@ class SlateApp {
         background: this.background,
         dark: state.dark,
       });
-      await shareOrDownload(result.blob, safeFilename(this.board?.title, "png"));
+      if (await shareOrDownload(result.blob, safeFilename(this.board?.title, "png")) === "cancelled") return;
       if (result.lowered) {
         toast(`Exported at ${result.scale}x — this device could not render the size you picked.`, { tone: "warn", timeout: 6000 });
       } else {
@@ -2332,7 +2422,7 @@ class SlateApp {
         dark: state.dark,
         embedFont: state.embedFont,
       });
-      await shareOrDownload(blob, safeFilename(this.board?.title, "svg"));
+      if (await shareOrDownload(blob, safeFilename(this.board?.title, "svg")) === "cancelled") return;
       toast("Exported SVG.");
     } catch (error) {
       toast(error.message || "SVG export failed.", { tone: "error", timeout: 7000 });
@@ -2350,7 +2440,7 @@ class SlateApp {
       viewBackgroundColor: this.background,
     }, this.files);
     const blob = new Blob([JSON.stringify(file)], { type: "application/json" });
-    await shareOrDownload(blob, safeFilename(this.board?.title, "excalidraw"));
+    if (await shareOrDownload(blob, safeFilename(this.board?.title, "excalidraw")) === "cancelled") return;
     toast("Exported .excalidraw — it opens on excalidraw.com.");
   }
 
@@ -2370,11 +2460,11 @@ class SlateApp {
         // the drawing silently comes apart (model.js). `keepSeed` leaves the
         // hand-drawn wobble exactly as it was in the file.
         const incoming = cloneElements(parsed.elements, { keepSeed: true });
-        this.history.run(Actions.add(incoming));
-        // The files map rides along untouched. Stage 1 cannot draw images, but
-        // dropping them would delete photos from the user's own file on the
-        // next export (Build_Plan 5-2).
+        // Before the elements are added: the first repaint looks its images up
+        // here, and one that is not found stays an empty frame.
         this.files = { ...this.files, ...(parsed.files || {}) };
+        setFileSource(this.files);
+        this.history.run(Actions.add(incoming));
         this.setSelection(new Set(incoming.map((element) => element.id)));
         this.markStatic();
         this.requestRender();
@@ -2396,12 +2486,17 @@ class SlateApp {
 
   async doBackup() {
     try {
-      await this.saveNow();
-      // Overlay the live board even when local storage is full: a recovery
-      // backup must contain what the user can currently see.
+      const saved = await this.saveNow();
+      // Overlay the live board when local storage is full: a recovery backup
+      // must contain what the user can currently see. After a successful save
+      // the disk is right, and may be newer if another window is open.
       const result = await downloadBackup({
-        currentBoard: this.board ? { meta: this.board, content: this.boardContent() } : null,
+        currentBoard: this.board && !saved ? { meta: this.board, content: this.boardContent() } : null,
       });
+      if (result.result === "cancelled") {
+        toast("Backup not saved.", { tone: "warn" });
+        return;
+      }
       toast(`Backup ready — ${result.boards} board${result.boards === 1 ? "" : "s"} (${result.filename}).`, { timeout: 6000 });
     } catch (error) {
       toast(error.message || "Backup failed.", { tone: "error", timeout: 7000 });
@@ -2432,7 +2527,9 @@ class SlateApp {
             await downloadBackup().catch(() => {});
           },
         });
-        toast(`Restored ${result.boards} board${result.boards === 1 ? "" : "s"}.`);
+        toast(`Restored ${result.boards} board${result.boards === 1 ? "" : "s"}.`
+          + (result.copies ? ` ${result.copies} had a newer version here, so the backup version was added as "… (from backup)".` : ""),
+        { timeout: result.copies ? 9000 : 4000 });
         const boards = await listBoards();
         // The restore already wrote the replacement. Flushing the old scene
         // here would overwrite it again when the backup contains the same ID.
@@ -2575,21 +2672,27 @@ class SlateApp {
     }
     const ok = await confirmDialog({
       title: "Recover previous version",
-      message: `Replace the current board with the previously saved version (${previous.elements.filter((e) => !e.isDeleted).length} elements)? The current version stays in the undo history.`,
+      message: `Replace the current board with the previously saved version (${previous.elements.filter((e) => !e.isDeleted).length} elements)? The current version takes its place, so recovering again switches back.`,
       confirmLabel: "Recover",
     });
     if (!ok) return;
-    // Swap the whole element set, then start a fresh history — the version
-    // being replaced is already on disk as the new :prev slot after the next
-    // save, so this is reversible in one more step rather than zero.
+    // Put the current version on disk first. The save after the swap then moves
+    // it to the previous-version slot, which is what makes this reversible.
+    const boardId = this.board.id;
+    if (!await this.saveNow() || this.board.id !== boardId) return;
     this.scene.replaceAll(previous.elements);
     this.history = new History(this.scene);
+    this.files = previous.files || {};
+    forgetImages();
+    setFileSource(this.files);
+    this.background = previous.appState?.viewBackgroundColor || DEFAULT_APP_STATE.viewBackgroundColor;
+    this.applyBackground();
     this.selection = new Set();
     this.markStatic();
     this.requestRender();
     this.refreshProps();
     this.scheduleSave();
-    toast("Recovered the previous saved version.");
+    if (await this.saveNow()) toast("Recovered the previous version. Recover again to switch back.");
   }
 
   /* ------------------------------------------------------- install hinting */

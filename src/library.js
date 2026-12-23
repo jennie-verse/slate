@@ -8,7 +8,7 @@
 //
 // Pure module apart from the settings read/write — no DOM.
 
-import { SOURCE } from "./model.js";
+import { SOURCE, cleanNumbers } from "./model.js";
 import { readSetting, writeSetting } from "./store.js";
 import { boundsOfMany } from "./geometry.js";
 import { cloneElements } from "./model.js";
@@ -132,7 +132,7 @@ export function parseFile(text) {
       status: entry?.status || "unpublished",
       name: entry?.name || "",
       created: entry?.created || Date.now(),
-      elements: elements.map((element) => ({ ...element })),
+      elements: elements.filter((element) => element && typeof element === "object").map(cleanNumbers),
       // Absent in a file written by the original — an item from there simply
       // has no images to carry.
       files: (!Array.isArray(entry) && entry?.files) || {},

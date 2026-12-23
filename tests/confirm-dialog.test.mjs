@@ -80,3 +80,15 @@ test("dismissing a confirm (X, Escape, backdrop) resolves null and never confirm
   assert.equal(await p, true);
   assert.equal(find((n) => n.className === "backdrop").length, 0, "dialog removed");
 });
+
+test("Escape closes only the topmost dialog", async () => {
+  const { openDialog, confirmDialog, anyDialogOpen } = await import("../src/ui.js");
+  const escape = () => [...docListeners.keydown].forEach((fn) => fn({ key: "Escape", stopPropagation() {} }));
+  const settings = openDialog({ title: "Settings", build() {} });
+  const p = confirmDialog({ title: "t", message: "m" });
+  escape();
+  assert.equal(await p, null);
+  assert.ok(settings.dialog.isConnected || anyDialogOpen(), "the dialog below stays");
+  escape();
+  assert.equal(anyDialogOpen(), false);
+});

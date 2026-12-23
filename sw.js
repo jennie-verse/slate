@@ -2,7 +2,7 @@
 // Settings shows APP_BUILD, so "what is deployed" and "what is running on this
 // device" can be told apart at a glance. Editing this file without bumping both
 // leaves the old build cached and the fix invisible.
-const VERSION = "2026.11.12-foldable4";
+const VERSION = "2026.12.23-audit1";
 const SHELL_CACHE = `slate-shell-${VERSION}`;
 const FONT_CACHE = `slate-font-${VERSION}`;
 
@@ -75,25 +75,26 @@ const OPTIONAL = [
   "./docs/README-KO.md",
   "./docs/USER-GUIDE-KO.md",
   "./docs/TROUBLESHOOTING-KO.md",
-  "../shared/v1/sync.js",
+  "../shared/v2/sync.js",
   "../shared/v2/journal.js",
 ];
 
 self.addEventListener("install", (event) => {
   event.waitUntil((async () => {
     const shell = await caches.open(SHELL_CACHE);
-    const shellFiles = await Promise.all(APP_SHELL.map(async (url) => {
+    // Stored as they arrive: over HTTP/1.1 (a local server, some proxies) a few
+    // unread responses hold every connection and the rest would wait for ever.
+    await Promise.all(APP_SHELL.map(async (url) => {
       const request = new Request(url, { cache: "reload" });
       const response = await fetch(request);
       if (!response.ok) throw new Error(`Could not cache ${url}: ${response.status}`);
-      return [request, response];
+      await shell.put(request, response);
     }));
-    await Promise.all(shellFiles.map(([request, response]) => shell.put(request, response)));
     const fonts = await caches.open(FONT_CACHE);
     await Promise.all(OPTIONAL.map((url) => fetch(new Request(url, { cache: "reload" }))
       .then((response) => (response.ok ? fonts.put(url, response) : null))
       .catch(() => null)));
-    // The shell was cached atomically above, so activate immediately. A broken
+    // A missing shell file has already failed the install, so activate immediately. A broken
     // old module graph cannot post SKIP_WAITING from app code.
     await self.skipWaiting();
   })());
@@ -129,26 +130,42 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(cacheFirst(request));
 });
 
+// Every app of this site shares one Cache Storage, so only slate's own caches
+// may answer: caches.match() would also find another app's file.
+// Each cache holds one build, so a ?v= stamp makes no difference to the file.
+async function ownMatch(request) {
+  for (const name of [SHELL_CACHE, FONT_CACHE]) {
+    const cached = await (await caches.open(name)).match(request, { ignoreSearch: true });
+    if (cached) return cached;
+  }
+  return undefined;
+}
+
 async function networkFirstNavigation(request) {
+  const url = new URL(request.url);
+  const root = new URL("./", self.location.href).pathname;
+  // Only the app page itself may refresh the stored shell. A help page opened
+  // in the same tab would otherwise become what slate shows offline.
+  const isShell = url.pathname === root || url.pathname === `${root}index.html`;
   try {
     const response = await withTimeout(fetch(request), 3500);
-    if (response.ok) {
+    if (response.ok && isShell && !url.search) {
       const cache = await caches.open(SHELL_CACHE);
       await cache.put("./index.html", response.clone());
     }
     return response;
   } catch {
-    return (await caches.match(request))
-      || (await caches.match("./index.html"))
+    return (!isShell && await ownMatch(request))
+      || (await ownMatch("./index.html"))
       || Response.error();
   }
 }
 
 async function cacheFirst(request) {
-  const cached = await caches.match(request);
+  const cached = await ownMatch(request);
   if (cached) return cached;
   const response = await fetch(request);
-  if (response.ok && new URL(request.url).origin === self.location.origin) {
+  if (response.ok && !new URL(request.url).search) {
     const cache = await caches.open(SHELL_CACHE);
     await cache.put(request, response.clone());
   }

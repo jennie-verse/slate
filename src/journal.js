@@ -66,7 +66,7 @@ export async function recordSession(record) {
   } catch { return false; }
 }
 
-async function sharedV1() { return import("../../shared/v1/sync.js"); }
+async function sharedSync() { return import("../../shared/v2/sync.js"); }
 
 export function isJournalEnabled() { return readItem(ENABLED_KEY) === "1"; }
 export function getJournalState() { return { enabled: isJournalEnabled(), ...lastState }; }
@@ -93,7 +93,7 @@ export function removeToken() {
 async function ensureContext(preferredName) {
   let context = readItem(CONTEXT_KEY);
   if (!context) {
-    const shared = await sharedV1();
+    const shared = await sharedSync();
     context = await shared.ensureContextId("slate", () => String(preferredName || "").trim());
   }
   if (preferredName) writeItem(CONTEXT_LABEL_KEY, String(preferredName).trim());

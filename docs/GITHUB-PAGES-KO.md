@@ -51,18 +51,19 @@ git push -u origin main
 
 ## 2. 업데이트
 
-### 2-1. 반드시 함께 바꿔야 하는 두 곳
+### 2-1. 반드시 함께 바꿔야 하는 세 곳
 
-Service Worker를 고쳤다면 — 아니, **파일을 하나라도 고쳤다면** 아래 두 값을 같은 값으로 올립니다.
+Service Worker를 고쳤다면 — 아니, **파일을 하나라도 고쳤다면** 아래 세 값을 같은 값으로 올립니다.
 
 | 파일 | 값 |
 |---|---|
 | `sw.js` | `const VERSION = "..."` |
 | `src/version.js` | `export const APP_BUILD = "..."` |
+| `index.html` | `./src/sw-register.js?v=...` |
 
 형식은 `2026.08.13-stage1` 처럼 날짜와 짧은 이름입니다.
 
-**이걸 빠뜨리면 고친 내용이 기기에 나타나지 않습니다.** Service Worker가 옛 파일을 캐시에서 먼저 내주기 때문입니다. `tests/static.test.mjs`가 두 값이 어긋나면 실패하도록 되어 있으니, 올리기 전에 테스트를 돌리세요.
+**이걸 빠뜨리면 고친 내용이 기기에 나타나지 않습니다.** Service Worker가 옛 파일을 캐시에서 먼저 내주기 때문입니다. `tests/static.test.mjs`가 세 값이 어긋나면 실패하도록 되어 있으니, 올리기 전에 테스트를 돌리세요.
 
 ```bash
 npm test

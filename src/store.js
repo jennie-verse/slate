@@ -38,7 +38,14 @@ function openOnce() {
         db.createObjectStore(STORE_SETTINGS, { keyPath: "key" });
       }
     };
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      const db = request.result;
+      // Safari can drop the connection of a tab that was in the background.
+      // Forgetting it here makes the next call open a new one.
+      db.onclose = () => { dbPromise = null; };
+      db.onversionchange = () => { db.close(); dbPromise = null; };
+      resolve(db);
+    };
     request.onerror = () => reject(request.error || new Error("IndexedDB open failed"));
     request.onblocked = () => reject(new Error("IndexedDB blocked by another tab"));
   });
@@ -72,6 +79,18 @@ function tx(db, storeNames, mode) {
   };
 }
 
+/** Start a transaction, reopening the database once if the connection was lost. */
+async function begin(storeNames, mode) {
+  const db = await open();
+  try {
+    return tx(db, storeNames, mode);
+  } catch (error) {
+    if (error?.name !== "InvalidStateError") throw error;
+    dbPromise = null;
+    return tx(await open(), storeNames, mode);
+  }
+}
+
 function request(req) {
   return new Promise((resolve, reject) => {
     req.onsuccess = () => resolve(req.result);
@@ -82,22 +101,19 @@ function request(req) {
 /* ------------------------------------------------------------------ boards */
 
 export async function listBoards({ includeDeleted = false } = {}) {
-  const db = await open();
-  const { transaction } = tx(db, [STORE_BOARDS], "readonly");
+  const { transaction } = await begin([STORE_BOARDS], "readonly");
   const all = await request(transaction.objectStore(STORE_BOARDS).getAll());
   const rows = includeDeleted ? all : all.filter((board) => !board.deletedAt);
   return rows.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
 
 export async function getBoard(id) {
-  const db = await open();
-  const { transaction } = tx(db, [STORE_BOARDS], "readonly");
+  const { transaction } = await begin([STORE_BOARDS], "readonly");
   return request(transaction.objectStore(STORE_BOARDS).get(id));
 }
 
 export async function putBoardMeta(meta) {
-  const db = await open();
-  const { transaction, done } = tx(db, [STORE_BOARDS], "readwrite");
+  const { transaction, done } = await begin([STORE_BOARDS], "readwrite");
   transaction.objectStore(STORE_BOARDS).put(meta);
   await done;
   return meta;
@@ -122,8 +138,7 @@ export async function restoreBoard(id) {
 
 /** Hard removal, used only by "reset everything" after an explicit confirmation. */
 export async function purgeBoard(id) {
-  const db = await open();
-  const { transaction, done } = tx(db, [STORE_BOARDS, STORE_CONTENT], "readwrite");
+  const { transaction, done } = await begin([STORE_BOARDS, STORE_CONTENT], "readwrite");
   transaction.objectStore(STORE_BOARDS).delete(id);
   transaction.objectStore(STORE_CONTENT).delete(id);
   transaction.objectStore(STORE_CONTENT).delete(`${id}:prev`);
@@ -133,8 +148,7 @@ export async function purgeBoard(id) {
 /* ----------------------------------------------------------------- content */
 
 export async function readContent(id) {
-  const db = await open();
-  const { transaction } = tx(db, [STORE_CONTENT], "readonly");
+  const { transaction } = await begin([STORE_CONTENT], "readonly");
   return request(transaction.objectStore(STORE_CONTENT).get(id));
 }
 
@@ -143,23 +157,38 @@ export async function readPreviousContent(id) {
 }
 
 /**
- * Write board contents, keeping exactly one previous copy.
- * One slot, oldest discarded. Costs one board's worth of space and buys back
- * the case where the app overwrites the only copy with something broken.
+ * Read and write one board in a single transaction, so that a second window
+ * cannot save in between.
+ *
+ * `build(meta, content)` gets the stored rows and returns what to write:
+ *   content   new content row
+ *   meta      new board row
+ *   previous  true to move the stored content to the one-slot safety copy.
+ *             One slot, oldest discarded: it costs one board's worth of space
+ *             and buys back the case where the only copy is overwritten.
+ * Whatever is left out stays as it is; throwing writes nothing.
  */
-export async function writeContent(id, content) {
-  const db = await open();
-  const { transaction, done } = tx(db, [STORE_CONTENT], "readwrite");
-  const store = transaction.objectStore(STORE_CONTENT);
-  const existing = await request(store.get(id));
-  if (existing) store.put({ ...existing, id: `${id}:prev` });
-  store.put({ ...content, id });
-  await done;
+export async function commitBoard(id, build) {
+  const { transaction, done } = await begin([STORE_BOARDS, STORE_CONTENT], "readwrite");
+  try {
+    const boards = transaction.objectStore(STORE_BOARDS);
+    const contents = transaction.objectStore(STORE_CONTENT);
+    const [meta, content] = await Promise.all([request(boards.get(id)), request(contents.get(id))]);
+    const next = build(meta, content);
+    if (next.previous && content) contents.put({ ...content, id: `${id}:prev` });
+    if (next.content) contents.put({ ...next.content, id });
+    if (next.meta) boards.put(next.meta);
+    await done;
+    return next.meta || meta;
+  } catch (error) {
+    done.catch(() => {});
+    try { transaction.abort(); } catch { /* already finished */ }
+    throw error;
+  }
 }
 
 export async function writeContentRaw(id, content) {
-  const db = await open();
-  const { transaction, done } = tx(db, [STORE_CONTENT], "readwrite");
+  const { transaction, done } = await begin([STORE_CONTENT], "readwrite");
   transaction.objectStore(STORE_CONTENT).put({ ...content, id });
   await done;
 }
@@ -167,22 +196,19 @@ export async function writeContentRaw(id, content) {
 /* ---------------------------------------------------------------- settings */
 
 export async function readSetting(key, fallback = null) {
-  const db = await open();
-  const { transaction } = tx(db, [STORE_SETTINGS], "readonly");
+  const { transaction } = await begin([STORE_SETTINGS], "readonly");
   const row = await request(transaction.objectStore(STORE_SETTINGS).get(key));
   return row ? row.value : fallback;
 }
 
 export async function writeSetting(key, value) {
-  const db = await open();
-  const { transaction, done } = tx(db, [STORE_SETTINGS], "readwrite");
+  const { transaction, done } = await begin([STORE_SETTINGS], "readwrite");
   transaction.objectStore(STORE_SETTINGS).put({ key, value });
   await done;
 }
 
 export async function readAllSettings() {
-  const db = await open();
-  const { transaction } = tx(db, [STORE_SETTINGS], "readonly");
+  const { transaction } = await begin([STORE_SETTINGS], "readonly");
   const rows = await request(transaction.objectStore(STORE_SETTINGS).getAll());
   const out = {};
   for (const row of rows) out[row.key] = row.value;
@@ -192,8 +218,7 @@ export async function readAllSettings() {
 /* -------------------------------------------------------- bulk / diagnostics */
 
 export async function exportEverything() {
-  const db = await open();
-  const { transaction } = tx(db, [STORE_BOARDS, STORE_CONTENT, STORE_SETTINGS], "readonly");
+  const { transaction } = await begin([STORE_BOARDS, STORE_CONTENT, STORE_SETTINGS], "readonly");
   const boards = await request(transaction.objectStore(STORE_BOARDS).getAll());
   const contents = await request(transaction.objectStore(STORE_CONTENT).getAll());
   const settings = await request(transaction.objectStore(STORE_SETTINGS).getAll());
@@ -206,8 +231,7 @@ export async function exportEverything() {
 }
 
 export async function importEverything({ boards = [], contents = [], settings = [] }, { replace = false } = {}) {
-  const db = await open();
-  const { transaction, done } = tx(db, [STORE_BOARDS, STORE_CONTENT, STORE_SETTINGS], "readwrite");
+  const { transaction, done } = await begin([STORE_BOARDS, STORE_CONTENT, STORE_SETTINGS], "readwrite");
   const boardStore = transaction.objectStore(STORE_BOARDS);
   const contentStore = transaction.objectStore(STORE_CONTENT);
   const settingStore = transaction.objectStore(STORE_SETTINGS);

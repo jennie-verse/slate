@@ -9,7 +9,7 @@
 // outright, so the fallback is not optional — without it, copy/paste would work
 // on the desktop and silently do nothing on the iPad this app is FOR.
 
-import { cloneElements } from "./model.js";
+import { cleanNumbers, cloneElements } from "./model.js";
 
 export const CLIPBOARD_TYPE = "excalidraw/clipboard";
 
@@ -111,7 +111,7 @@ export function materialise(elements, offset) {
   // cloneElements clears isDeleted on every copy — which is what makes paste
   // work at all — so the filter has to be here, at the boundary where foreign
   // elements arrive.
-  return cloneElements(elements.filter((element) => !element?.isDeleted), offset);
+  return cloneElements(elements.filter((element) => element && !element.isDeleted).map(cleanNumbers), offset);
 }
 
 /** PNG/SVG onto the system clipboard, where the browser allows it. */

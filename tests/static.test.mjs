@@ -53,10 +53,10 @@ test("optional cache entries that exist are real files", () => {
   const urls = [...block.matchAll(/"([^"]+)"/g)].map((match) => match[1]);
   for (const url of urls) {
     if (url.startsWith("./docs/")) continue;   // docs are allowed to be added later
-    if (url === "../shared/v1/sync.js" || url === "../shared/v2/journal.js") continue;
+    if (url === "../shared/v2/sync.js" || url === "../shared/v2/journal.js") continue;
     assert.ok(existsSync(join(root, url)), `optional precache missing: ${url}`);
   }
-  assert.ok(urls.includes("../shared/v1/sync.js"));
+  assert.ok(urls.includes("../shared/v2/sync.js"));
   assert.ok(urls.includes("../shared/v2/journal.js"));
 });
 
@@ -151,7 +151,7 @@ test("service worker registration survives app-module startup failure", () => {
   // prevents the new worker from ever installing and the blank screen persists.
   const html = read("index.html");
   assert.ok(
-    html.indexOf('./src/sw-register.js?v=2026.11.12-foldable4') < html.indexOf('./src/app.js'),
+    html.indexOf('./src/sw-register.js?v=2026.12.23-audit1') < html.indexOf('./src/app.js'),
     "register the worker before loading the app module",
   );
   const register = read("src/sw-register.js");
@@ -394,7 +394,7 @@ test("foldable/Mac layout rules exist and the version stamps agree", () => {
   assert.match(css, /@media \(hover: hover\) and \(pointer: fine\)/);
   assert.match(css, /--fs-input:\s*16px/);
   const stamp = read("src/version.js").match(/APP_BUILD = "([^"]+)"/)[1];
-  assert.equal(stamp, "2026.11.12-foldable4");
+  assert.equal(stamp, "2026.12.23-audit1");
   assert.ok(read("index.html").includes(`sw-register.js?v=${stamp}`), "index.html query must carry the build stamp");
 });
 

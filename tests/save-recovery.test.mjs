@@ -19,7 +19,7 @@ function appHarness(globals = {}) {
     pruneFiles() {}, contentFingerprint: () => null, cancelGesture() {},
     usageSessions: { clearItem() { throw new Error('must not leave failed board'); } },
   });
-  app.scene = { toJSON: () => structuredClone(app.elements) };
+  app.scene = { toJSON: () => structuredClone(app.elements), all: () => app.elements };
   return app;
 }
 
@@ -40,6 +40,34 @@ test('save calls share a queue and keep edits made during a storage write', asyn
   assert.notEqual(app.saveState, 'saved');
   pending.shift()();
   assert.deepEqual(await Promise.all([first, second]), [true, true]);
+  assert.equal(app.saveState, 'saved');
+});
+
+test('nothing is written when nothing changed since the last save', async () => {
+  let writes = 0;
+  const app = appHarness({ saveBoard: async meta => { writes += 1; return meta; } });
+  await app.saveNow();
+  await app.saveNow({ blocking: true });
+  assert.equal(writes, 1);
+  app.viewport.scrollX = 40;
+  await app.saveNow();
+  assert.equal(writes, 2);
+});
+
+test('a board changed in another window keeps this version as a copy', async () => {
+  const writes = [];
+  const app = appHarness({
+    LAST_BOARD_KEY: 'lastBoardId', writeSetting: async () => {},
+    createBoard: async title => ({ id: 'copy', title }),
+    saveBoard: async (meta, payload) => {
+      if (meta.id === 'board') throw Object.assign(new Error('changed'), { code: 'BOARD_CHANGED' });
+      writes.push([meta.id, payload.elements[0].id]); return meta;
+    },
+  });
+  app.usageSessions = { start() {} };
+  assert.equal(await app.saveNow(), true);
+  assert.equal(app.board.title, 'Keep me (copy)');
+  assert.deepEqual(writes, [['copy', 'first']]);
   assert.equal(app.saveState, 'saved');
 });
 

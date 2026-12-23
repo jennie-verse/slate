@@ -140,7 +140,7 @@ export function renderProps(container, app) {
     app.setStyle(changes);
     if (selected.length) {
       const ids = selected.map((element) => element.id);
-      app.history.run(Actions.update(ids, changes));
+      app.history.run(Actions.update(ids, app.styleChanges(selected, changes)));
       // A font size change re-wraps a label and can regrow its host, which then
       // moves the arrows bound to it. Merged into the same undo step so one
       // Ctrl+Z takes the whole thing back (history.js).
@@ -150,6 +150,35 @@ export function renderProps(container, app) {
       app.scheduleSave();
     }
     renderProps(container, app);
+  };
+
+  // The system colour picker reports every colour passed on the way. Those are
+  // previews; closing it records one undo step from the original colour.
+  const colorDrag = (key) => {
+    const ids = selected.map((element) => element.id);
+    let before = null;
+    return {
+      preview: (color) => {
+        app.setStyle({ [key]: color });
+        if (!selected.length) return;
+        before ||= selected.map((element) => ({ [key]: element[key] }));
+        app.history.runSilent(Actions.update(ids, { [key]: color }));
+        app.markStatic();
+        app.requestRender();
+        app.scheduleSave();
+      },
+      finish: (color) => {
+        if (!before) { commit({ [key]: color }); return; }
+        app.setStyle({ [key]: color });
+        app.history.runSilent(Actions.update(ids, { [key]: color }));
+        app.history.record(Actions.update(ids, before), Actions.update(ids, { [key]: color }));
+        before = null;
+        app.markStatic();
+        app.requestRender();
+        app.scheduleSave();
+        renderProps(container, app);
+      },
+    };
   };
 
   for (const field of fields) {
@@ -166,7 +195,7 @@ export function renderProps(container, app) {
             onSelect: (color) => commit({ strokeColor: color }),
           }));
         }
-        row.appendChild(customColorButton(value, dark, (color) => commit({ strokeColor: color }), "Custom stroke colour"));
+        row.appendChild(customColorButton(value, dark, colorDrag("strokeColor"), "Custom stroke colour"));
         container.appendChild(wrapper);
         break;
       }
@@ -185,7 +214,7 @@ export function renderProps(container, app) {
         row.appendChild(customColorButton(
           value === "transparent" ? "#FBE4EA" : value,
           dark,
-          (color) => commit({ backgroundColor: color }),
+          colorDrag("backgroundColor"),
           "Custom fill colour",
         ));
         container.appendChild(wrapper);
@@ -531,7 +560,7 @@ export function renderProps(container, app) {
   }
 }
 
-function customColorButton(value, dark, onSelect, label) {
+function customColorButton(value, dark, { preview, finish }, label) {
   const wrapper = el("label", "swatch swatch-custom", { title: label });
   const chip = el("span", "swatch-chip");
   chip.style.background = displayColor(value && value !== "transparent" ? value : "#FFFFFF", dark);
@@ -540,7 +569,11 @@ function customColorButton(value, dark, onSelect, label) {
     value: /^#[0-9a-f]{6}$/i.test(value || "") ? value : "#4A3A40",
     "aria-label": label,
   });
-  input.addEventListener("input", () => onSelect(input.value));
+  input.addEventListener("input", () => {
+    chip.style.background = displayColor(input.value, dark);
+    preview(input.value);
+  });
+  input.addEventListener("change", () => finish(input.value));
   wrapper.appendChild(chip);
   wrapper.appendChild(input);
   return wrapper;

@@ -19,7 +19,7 @@
 //    script carrier.
 
 import rough from "../vendor/rough.esm.js";
-import { FILE_VERSION, SOURCE, displayColor, fontStackFor, DEFAULT_EXPORT_PADDING, EXPORT_SCALES } from "./model.js";
+import { FILE_VERSION, SOURCE, displayColor, fontStackFor, DEFAULT_EXPORT_PADDING, EXPORT_SCALES, cleanNumbers, localDay } from "./model.js";
 import { boundsOfMany, localBounds } from "./geometry.js";
 import { drawablesFor, freedrawOutline, outlineToSvgPath, arrowheadShape, cornerRadius } from "./shapes.js";
 import { entryFor } from "./registry.js";
@@ -65,7 +65,9 @@ export function parseExcalidrawFile(text) {
     // autosave is full of them — and cloneElements clears isDeleted on every
     // copy, so importing without this filter resurrects every shape the other
     // person had deleted.
-    elements: data.elements.filter((element) => !element?.isDeleted).map((element) => ({ ...element })),
+    elements: data.elements.filter((element) => !element?.isDeleted)
+      .filter((element) => element && typeof element === "object")
+      .map(cleanNumbers),
     appState: data.appState || {},
     // Preserved verbatim. Images are not drawn in stage 1 — that is different
     // from throwing them away.
@@ -303,15 +305,19 @@ function arrowheadsSvg(element, dark) {
   for (const [kind, atStart] of [[element.startArrowhead, true], [element.endArrowhead, false]]) {
     const shape = arrowheadShape(kind, element.points || [], atStart, element.strokeWidth || 1);
     if (!shape) continue;
+    // Outline heads are hollow, as on the canvas (registry.js).
+    const paint = shape.filled
+      ? `fill="${escapeXml(stroke)}"`
+      : `fill="none" stroke="${escapeXml(stroke)}" stroke-width="${element.strokeWidth || 1}" stroke-linejoin="round"`;
     if (shape.kind === "lines") {
       for (const [a, b] of shape.lines) {
         parts.push(`<line x1="${round(a[0])}" y1="${round(a[1])}" x2="${round(b[0])}" y2="${round(b[1])}" stroke="${escapeXml(stroke)}" stroke-width="${element.strokeWidth || 1}" stroke-linecap="round"/>`);
       }
     } else if (shape.kind === "circle") {
-      parts.push(`<circle cx="${round(shape.cx)}" cy="${round(shape.cy)}" r="${round(shape.r)}" fill="${escapeXml(stroke)}"/>`);
+      parts.push(`<circle cx="${round(shape.cx)}" cy="${round(shape.cy)}" r="${round(shape.r)}" ${paint}/>`);
     } else if (shape.kind === "polygon") {
       const points = shape.points.map((p) => `${round(p[0])},${round(p[1])}`).join(" ");
-      parts.push(`<polygon points="${points}" fill="${escapeXml(stroke)}"/>`);
+      parts.push(`<polygon points="${points}" ${paint}/>`);
     }
   }
   return parts.join("");
@@ -378,7 +384,8 @@ export async function exportSVG(elements, {
   padding = DEFAULT_EXPORT_PADDING,
   embedFont = true,
 } = {}) {
-  const live = elements.filter((element) => !element.isDeleted);
+  // Drawings saved by earlier versions were not checked when they were read.
+  const live = elements.filter((element) => !element.isDeleted).map(cleanNumbers);
   if (!live.length) throw new Error("Nothing to export — this board is empty.");
   const box = exportBounds(live, padding);
 
@@ -454,6 +461,6 @@ export function safeFilename(name, extension) {
     .replace(/\s+/g, "-")
     .replace(/^[.\-]+|[.\-]+$/g, "")
     .slice(0, 60) || "board";
-  const date = new Date().toISOString().slice(0, 10);
+  const date = localDay();
   return `slate-${cleaned}-${date}.${extension}`;
 }

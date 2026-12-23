@@ -14,7 +14,7 @@
 //   * grid and object snapping pull the drag onto round numbers (snapping.js).
 
 import {
-  localBounds, boundsOfMany, handleAt, elementsInBox, rotatePoint, scalePoints, resizeBox,
+  localBounds, boundsOfMany, centerOf, handleAt, elementsInBox, rotatePoint, scalePoints, resizeBox,
   worldBounds,
 } from "../geometry.js";
 import { entryFor } from "../registry.js";
@@ -207,8 +207,11 @@ export const selectTool = {
       const changes = state.before.map((element) => {
         if (state.ids.length === 1) return { angle };
         const delta = angle - state.startAngle;
-        const [nx, ny] = rotatePoint(element.x, element.y, cx, cy, delta);
-        return { x: nx, y: ny, angle: (element.angle || 0) + delta };
+        // x/y is the corner of the unrotated box and the element turns around
+        // its own centre, so it is the centre that travels around the group's.
+        const [fromX, fromY] = centerOf(element);
+        const [toX, toY] = rotatePoint(fromX, fromY, cx, cy, delta);
+        return { x: element.x + toX - fromX, y: element.y + toY - fromY, angle: (element.angle || 0) + delta };
       });
       app.history.runSilent(Actions.update(state.ids, changes));
       app.syncBindings(state.ids, { silent: true });

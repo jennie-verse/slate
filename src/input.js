@@ -187,6 +187,12 @@ export class InputManager {
   onPointerCancel = (event) => {
     this.cancelLongPress();
     if (event.pointerType === "touch") this.touches.delete(event.pointerId);
+    // iOS cancels touches for system gestures. A pinch left open here would
+    // swallow every later touch.
+    if (this.pinch && this.touches.size < 2) {
+      this.pinch = null;
+      this.app.scheduleSave();
+    }
     if (event.pointerId !== this.activePointerId) return;
     this.activePointerId = null;
     this.penActive = false;

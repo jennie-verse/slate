@@ -6,7 +6,7 @@
 // than needing a separate exercise later (Expansion_Plan 4-3).
 
 import {
-  listBoards, getBoard, putBoardMeta, readContent, writeContent, writeContentRaw,
+  listBoards, getBoard, putBoardMeta, readContent, commitBoard, writeContentRaw,
   deleteBoard, restoreBoard, purgeBoard, estimateBytes, readPreviousContent,
 } from "./store.js";
 import { newId, DEFAULT_CANVAS_BACKGROUND } from "./model.js";
@@ -47,28 +47,55 @@ export async function loadBoard(id) {
   };
 }
 
-export async function saveBoard(meta, { elements, appState, files }) {
+/** Another window saved this board after this one read it. */
+export class BoardChangedError extends Error {
+  constructor() {
+    super("This board was changed in another window.");
+    this.code = "BOARD_CHANGED";
+  }
+}
+
+// A rename leaves the drawing alone, so it is not a competing change. An older
+// slate keeps these two stamps as they are and only moves updatedAt.
+export function onlyRenamed(stored, known) {
+  return stored.renamedAt === stored.updatedAt && stored.savedAt === known.savedAt;
+}
+
+/**
+ * @param {object} meta the board row this window last read or wrote
+ * @param {{contentChanged?: boolean}} options false when only the view (scroll,
+ *   zoom, grid) moved: that is saved without counting as an edit
+ */
+export async function saveBoard(meta, { elements, appState, files }, { contentChanged = true } = {}) {
   const content = { elements, appState, files: files || {} };
-  const bytes = estimateBytes(content);
-  await writeContent(meta.id, content);
   const next = {
     ...meta,
-    updatedAt: Date.now(),
     elementCount: elements.filter((element) => !element.isDeleted).length,
-    bytes,
+    bytes: contentChanged ? estimateBytes(content) : meta.bytes,
     schemaVersion: SCHEMA_VERSION,
   };
-  await putBoardMeta(next);
-  return next;
+  const saved = await commitBoard(meta.id, (stored, storedContent) => {
+    const inStep = !stored || stored.updatedAt === meta.updatedAt;
+    if (!contentChanged) {
+      return inStep && storedContent ? { content: { ...storedContent, appState } } : {};
+    }
+    if (!inStep && !onlyRenamed(stored, meta)) throw new BoardChangedError();
+    const now = Math.max(Date.now(), (stored?.updatedAt || 0) + 1);
+    return {
+      content,
+      previous: true,
+      meta: { ...next, title: stored?.title ?? next.title, updatedAt: now, savedAt: now },
+    };
+  });
+  return contentChanged ? saved : meta;
 }
 
 export async function renameBoard(id, title) {
-  const meta = await getBoard(id);
-  if (!meta) return null;
-  meta.title = title;
-  meta.updatedAt = Date.now();
-  await putBoardMeta(meta);
-  return meta;
+  return (await commitBoard(id, (stored) => {
+    if (!stored) return {};
+    const now = Math.max(Date.now(), (stored.updatedAt || 0) + 1);
+    return { meta: { ...stored, title, updatedAt: now, renamedAt: now } };
+  })) || null;
 }
 
 export function formatBytes(bytes) {

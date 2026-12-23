@@ -83,6 +83,10 @@ export function toast(message, { tone = "info", timeout = 3600 } = {}) {
 
 let openDialogs = 0;
 
+// Dialogs can sit on top of each other (a confirmation over Settings). Only
+// the topmost one reacts to keys.
+const dialogStack = [];
+
 export function openDialog({ title, build, onClose, wide = false }) {
   const backdrop = el("div", "backdrop", { role: "presentation" });
   const dialog = el("div", `dialog${wide ? " dialog-wide" : ""}`, {
@@ -101,18 +105,24 @@ export function openDialog({ title, build, onClose, wide = false }) {
   const body = el("div", "dialog-body");
   dialog.appendChild(body);
   backdrop.appendChild(dialog);
+  const returnFocus = document.activeElement;
   document.body.appendChild(backdrop);
   openDialogs += 1;
+  dialogStack.push(backdrop);
 
   const close = () => {
     if (!backdrop.isConnected) return;
     backdrop.remove();
     openDialogs = Math.max(0, openDialogs - 1);
+    const wasTop = dialogStack[dialogStack.length - 1] === backdrop;
+    dialogStack.splice(dialogStack.indexOf(backdrop), 1);
     document.removeEventListener("keydown", onKey, true);
+    if (wasTop && returnFocus?.isConnected && returnFocus !== document.body) returnFocus.focus?.({ preventScroll: true });
     onClose?.();
   };
 
   const onKey = (event) => {
+    if (dialogStack[dialogStack.length - 1] !== backdrop) return;
     if (event.key === "Escape" && !event.isComposing) {
       event.stopPropagation();
       close();

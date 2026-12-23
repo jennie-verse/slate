@@ -200,6 +200,41 @@ export const DEFAULT_ELEMENT_STYLE = {
   arrowType: "round",
 };
 
+// What a missing or unreadable number falls back to when a file is read.
+const NUMBER_FIELDS = {
+  x: 0, y: 0, width: 0, height: 0, angle: 0,
+  strokeWidth: DEFAULT_ELEMENT_STYLE.strokeWidth, opacity: 100, roughness: DEFAULT_ELEMENT_STYLE.roughness,
+  fontSize: DEFAULT_FONT_SIZE, lineHeight: 1.25,
+};
+const finite = (value, fallback) => {
+  const number = value === null || value === "" || typeof value === "boolean" ? NaN : Number(value);
+  return Number.isFinite(number) ? number : fallback;
+};
+
+/**
+ * The same element with every numeric field a finite number. Files come from
+ * outside: a string there breaks the geometry and, written into an SVG, could
+ * carry markup. Fields that are fine or absent are left exactly as they were.
+ */
+export function cleanNumbers(element) {
+  const next = { ...element };
+  for (const [key, fallback] of Object.entries(NUMBER_FIELDS)) {
+    if (next[key] !== undefined) next[key] = finite(next[key], fallback);
+  }
+  if (next.points !== undefined && next.points !== null) {
+    next.points = (Array.isArray(next.points) ? next.points : [])
+      .filter(Array.isArray)
+      .map((point) => (point.every(Number.isFinite) ? point : point.map((value) => finite(value, 0))));
+  }
+  return next;
+}
+
+/** YYYY-MM-DD of the device's own calendar day (toISOString() gives the UTC day). */
+export function localDay(date = new Date()) {
+  const two = (value) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}`;
+}
+
 /**
  * Build a new element. Only the fields Excalidraw expects are written, so an
  * export drops straight into excalidraw.com.
