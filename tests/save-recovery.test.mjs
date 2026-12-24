@@ -71,6 +71,42 @@ test('a board changed in another window keeps this version as a copy', async () 
   assert.equal(app.saveState, 'saved');
 });
 
+test('changes cut off by a reload are put back when the board opens again', () => {
+  const saved = new Map();
+  const localStorage = { getItem: k => saved.get(k) ?? null, setItem: (k, v) => saved.set(k, v), removeItem: k => saved.delete(k) };
+  const open = (elements, updatedAt = 7) => {
+    const app = appHarness({ localStorage, UNSAVED_KEY: 'slate.unsaved', setFileSource() {} });
+    app.elements = structuredClone(elements);
+    app.scene.replaceAll = list => { app.elements = structuredClone(list); };
+    app.board.updatedAt = updatedAt;
+    app.savedMark = app.contentMark();
+    return app;
+  };
+  const disk = [{ id: 'a', version: 1, versionNonce: 1 }, { id: 'b', version: 1, versionNonce: 2 }];
+  const app = open(disk);
+  app.keepUnsaved();
+  assert.equal(saved.size, 0, 'nothing is kept when everything is saved');
+  Object.assign(app.elements[1], { version: 2, isDeleted: true });
+  app.elements.push({ id: 'c', version: 1, versionNonce: 3, fileId: 'F' });
+  app.files = { F: { id: 'F' }, unused: {} };
+  app.keepUnsaved();
+  const kept = saved.get('slate.unsaved');
+  assert.deepEqual(JSON.parse(kept).elements.map(e => e.id), ['b', 'c'], 'only what is not on disk');
+
+  const again = open(disk);
+  again.restoreUnsaved();
+  assert.deepEqual(again.elements.map(e => [e.id, !!e.isDeleted]), [['a', false], ['b', true], ['c', false]]);
+  assert.deepEqual(Object.keys(again.files), ['F']);
+  assert.notEqual(again.contentMark(), again.savedMark, 'the next save writes it');
+  assert.equal(saved.size, 0);
+
+  saved.set('slate.unsaved', kept);
+  const newer = open(disk, 8);
+  newer.restoreUnsaved();
+  assert.equal(newer.elements.length, 2, 'a board saved after all, or changed elsewhere, stays as it is');
+  assert.equal(saved.size, 0);
+});
+
 test('failed local save keeps the current board and prevents a destructive switch', async () => {
   const app = appHarness({
     saveBoard: async () => { throw new Error('quota exceeded'); },

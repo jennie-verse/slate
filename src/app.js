@@ -67,6 +67,7 @@ import { appendJournalSettings } from "./journal-ui.js";
 import { createSessionTracker } from "./activity-session.js";
 
 const SAVE_DEBOUNCE = 700;
+const UNSAVED_KEY = "slate.unsaved";
 const LAST_BOARD_KEY = "lastBoardId";
 
 class SlateApp {
@@ -158,7 +159,7 @@ class SlateApp {
     });
 
     // iOS can discard the tab without warning — force a final write on the way out.
-    window.addEventListener("pagehide", () => { this.usageSessions.stop(); this.saveNow({ blocking: true }); });
+    window.addEventListener("pagehide", () => { this.usageSessions.stop(); this.saveNow({ blocking: true }); this.keepUnsaved(); });
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") { this.usageSessions.stop(); this.saveNow({ blocking: true }); }
       else if (this.board) this.usageSessions.start({ id: this.board.id, title: this.board.title || "Untitled", itemType: "drawing-board" });
@@ -243,12 +244,14 @@ class SlateApp {
     this.selection = new Set();
     this.savedMark = this.contentMark();
     this.savedView = JSON.stringify(this.boardContent().appState);
+    this.restoreUnsaved();
     await writeSetting(LAST_BOARD_KEY, id).catch(() => {});
     this.applyBackground();
     this.markStatic();
     this.requestRender();
     this.updateChrome();
-    this.setSaveState("saved");
+    if (this.contentMark() === this.savedMark) this.setSaveState("saved");
+    else this.scheduleSave();
     if (journalOpened) journal.recordActivity(this.board, "opened").catch(() => {});
     this.usageSessions.start({ id: this.board.id, title: this.board.title || "Untitled", itemType: "drawing-board" });
   }
@@ -1425,6 +1428,40 @@ class SlateApp {
   }
 
   /**
+   * A reload ends the page before IndexedDB can finish a write, so the last
+   * stroke would be lost. localStorage writes at once: keep what is not on disk
+   * yet until the board is opened again.
+   */
+  keepUnsaved() {
+    if (!this.board || this.contentMark() === this.savedMark) return;
+    const saved = new Set(this.savedMark.slice(this.savedMark.indexOf("|") + 1).split(","));
+    const elements = this.scene.all()
+      .filter((element) => !saved.has(`${element.id}:${element.version}:${element.versionNonce}`));
+    const files = Object.fromEntries(elements.filter((element) => this.files[element.fileId])
+      .map((element) => [element.fileId, this.files[element.fileId]]));
+    try {
+      localStorage.setItem(UNSAVED_KEY, JSON.stringify({
+        id: this.board.id, updatedAt: this.board.updatedAt, background: this.background, elements, files,
+      }));
+    } catch { /* full or blocked: the normal save is still running */ }
+  }
+
+  /** Put those changes back, unless the board was saved after all. */
+  restoreUnsaved() {
+    try {
+      const kept = JSON.parse(localStorage.getItem(UNSAVED_KEY));
+      if (kept?.id !== this.board.id) return;
+      localStorage.removeItem(UNSAVED_KEY);
+      if (kept.updatedAt !== this.board.updatedAt) return;
+      const elements = new Map([...this.scene.toJSON(), ...kept.elements].map((element) => [element.id, element]));
+      this.scene.replaceAll([...elements.values()]);
+      this.files = { ...this.files, ...kept.files };
+      setFileSource(this.files);
+      this.background = kept.background;
+    } catch { /* nothing usable was kept */ }
+  }
+
+  /**
    * Write the board, or keep this window's version as a separate board when
    * another window has changed the same one in the meantime. Overwriting it
    * would silently delete what was drawn there.
@@ -1516,6 +1553,7 @@ class SlateApp {
           // await this same queue, including board changes and background saves.
         } while (generation !== this.saveGeneration);
         this.setSaveState("saved");
+        try { localStorage.removeItem(UNSAVED_KEY); } catch { /* storage blocked */ }
         return true;
       } catch (error) {
         this.setSaveState("error");
